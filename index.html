@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SonoCrypt · datos por sonido</title>
+<style>
+:root{--bg:#fafaf7;--fg:#1d1d1b;--mut:#66665f;--card:#fff;--bd:#d9d9d0;--ac:#0b6e6e;--acfg:#fff;--bad:#a1281e;--ok:#17703a;color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#141413;--fg:#ecece6;--mut:#a3a39b;--card:#1f1f1d;--bd:#3a3a36;--ac:#4fc3c3;--acfg:#0b1f1f;--bad:#ff8a7e;--ok:#6fd694;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#141413;--fg:#ecece6;--mut:#a3a39b;--card:#1f1f1d;--bd:#3a3a36;--ac:#4fc3c3;--acfg:#0b1f1f;--bad:#ff8a7e;--ok:#6fd694;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:760px;margin:0 auto;padding:20px 16px 40px}
+h1{font-size:1.5rem;margin:.2em 0}h2{font-size:1.05rem;margin:0 0 10px}
+p.s{color:var(--mut);margin:0 0 16px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin-bottom:14px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:end}.row>label{flex:1;min-width:150px}
+label{display:block;font-size:.85rem;color:var(--mut)}
+input,textarea,select{width:100%;margin-top:4px;padding:9px 10px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit}
+textarea{resize:vertical;min-height:70px}
+button{padding:9px 14px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit;cursor:pointer}
+button.p{background:var(--ac);color:var(--acfg);border-color:var(--ac)}
+button:disabled{opacity:.5;cursor:default}
+.m{margin-top:10px;display:flex;gap:10px;flex-wrap:wrap}
+#info,#err{font-size:.85rem;color:var(--mut);margin-top:8px}#err{color:var(--bad)}
+canvas{width:100%;height:90px;border:1px solid var(--bd);border-radius:8px;margin-top:10px;background:var(--bg)}
+ul{list-style:none;margin:10px 0 0;padding:0}
+li{border-top:1px solid var(--bd);padding:8px 0;word-break:break-word}
+li small{display:block;color:var(--mut)}li.ok small{color:var(--ok)}li.bad{color:var(--bad)}
+</style></head><body><main>
+<h1>SonoCrypt</h1>
+<p class="s">Envía texto de una página a otra usando solo sonido. Ambas deben compartir el mismo «lenguaje»: velocidad y clave.</p>
+
+<div class="card"><h2>Lenguaje compartido</h2>
+<div class="row">
+<label>Clave (vacía = sin cifrar)<input id="pw" type="text" autocomplete="off" placeholder="ej. clave-demo"></label>
+<label>Velocidad<select id="T"><option value="0.04">100 bit/s (rápida)</option><option value="0.08" selected>50 bit/s (equilibrada)</option><option value="0.12">33 bit/s (robusta)</option></select></label>
+</div></div>
+
+<div class="card"><h2>Emisor</h2>
+<label>Mensaje<textarea id="msg" maxlength="140">Hola desde Barranquilla</textarea></label>
+<div class="m"><button class="p" id="send">Emitir sonido</button>
+<label style="min-width:170px;flex:0">Prueba sin micrófono<select id="noise"><option value="">sin ruido</option><option value="0">ruido 0 dB</option><option value="-10">ruido −10 dB</option><option value="-15">ruido −15 dB</option></select></label>
+<button id="loop">Prueba en bucle</button></div>
+<div id="info"></div></div>
+
+<div class="card"><h2>Receptor</h2>
+<div class="m" style="margin-top:0"><button class="p" id="listen">Escuchar con el micrófono</button></div>
+<canvas id="cv" width="700" height="90"></canvas>
+<div id="err"></div><ul id="out"></ul></div>
+<p class="s">Cifrado: AES-256-GCM con clave derivada por PBKDF2 (100 000 iteraciones). Protocolo compatible con sonocrypt.py.</p>
+</main>
+<script>
+/*CORE*/
+const PRE=[0,15,0,15,0,15,3,12],F0=1500,DF=200,M=16;
+const te=new TextEncoder(),td=new TextDecoder();
+function crc8(a){let c=0;for(const b of a){c^=b;for(let i=0;i<8;i++)c=(c&128)?((c<<1)^7)&255:(c<<1)&255}return c}
+const kc={};
+async function keyFor(pw){if(kc[pw])return kc[pw];
+ const b=await crypto.subtle.importKey('raw',te.encode(pw),'PBKDF2',false,['deriveKey']);
+ return kc[pw]=await crypto.subtle.deriveKey({name:'PBKDF2',salt:te.encode('sonocrypt-v1'),iterations:100000,hash:'SHA-256'},b,{name:'AES-GCM',length:256},false,['encrypt','decrypt'])}
+async function encrypt(bytes,pw){const iv=crypto.getRandomValues(new Uint8Array(12));
+ const ct=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv,tagLength:64},await keyFor(pw),bytes));
+ const o=new Uint8Array(12+ct.length);o.set(iv);o.set(ct,12);return o}
+async function decrypt(blob,pw){if(blob.length<20)return null;
+ try{return new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:blob.slice(0,12),tagLength:64},await keyFor(pw),blob.slice(12)))}catch(e){return null}}
+function frame(p,mode){const d=[mode,p.length,...p];d.push(crc8(d));const s=[...PRE];for(const b of d)s.push(b>>4,b&15);return s}
+function synth(sym,T,fs){const n=Math.round(T*fs),x=new Float32Array(sym.length*n);let ph=0;
+ for(let i=0;i<sym.length;i++){const w=2*Math.PI*(F0+DF*sym[i])/fs;for(let j=0;j<n;j++){ph+=w;x[i*n+j]=0.5*Math.sin(ph)}}
+ const k=Math.round(.005*fs);for(let i=0;i<k;i++){const g=i/k;x[i]*=g;x[x.length-1-i]*=g}return x}
+class Decoder{
+ constructor(fs,T,cb){this.W=Math.round(T*fs);this.hop=this.W>>2;this.cb=cb;this.pend=new Float32Array(0);this.dom=[];this.base=0;this.ign=-1;
+  const W=this.W;this.c=[];this.s=[];
+  for(let i=0;i<M;i++){const f=F0+DF*i,c=new Float32Array(W),s=new Float32Array(W);
+   for(let n=0;n<W;n++){const a=2*Math.PI*f*n/fs;c[n]=Math.cos(a);s[n]=Math.sin(a)}this.c.push(c);this.s.push(s)}}
+ feed(chunk){const W=this.W,x=new Float32Array(this.pend.length+chunk.length);x.set(this.pend);x.set(chunk,this.pend.length);
+  let pos=0,added=0;
+  while(x.length-pos>=W){let best=0,bm=-1;
+   for(let i=0;i<M;i++){const c=this.c[i],s=this.s[i];let re=0,im=0;
+    for(let n=0;n<W;n++){const v=x[pos+n];re+=v*c[n];im+=v*s[n]}
+    const m=re*re+im*im;if(m>bm){bm=m;best=i}}
+   this.dom.push(best);pos+=this.hop;added++}
+  this.pend=x.slice(pos);if(added)this.scan()}
+ scan(){const d=this.dom,N=d.length;
+  for(let p=0;p<4;p++)for(let a=p;a+4*(PRE.length-1)<N;a+=4){
+   let ok=true;for(let j=0;j<PRE.length;j++)if(d[a+4*j]!==PRE[j]){ok=false;break}
+   if(!ok||this.base+a<this.ign)continue;
+   const r=k=>{const i=a+4*(PRE.length+k);return i<N?d[i]:-1};
+   const by=k=>{const h=r(2*k),l=r(2*k+1);return h<0||l<0?-1:(h<<4)|l};
+   const mode=by(0),L=by(1);if(mode<0||mode>1||L<0)continue;
+   const data=[mode,L];let full=true;
+   for(let k=0;k<L+1;k++){const b=by(k+2);if(b<0){full=false;break}if(k<L)data.push(b);else if(crc8(data)!==b)full=false}
+   if(!full)continue;
+   this.ign=this.base+a+4*(PRE.length+2*(L+3));
+   this.cb(mode,new Uint8Array(data.slice(2)))}
+  if(N>6000){const cut=N-4800;this.dom.splice(0,cut-cut%4);this.base+=cut-cut%4}}
+}
+/*END*/
+
+const $=id=>document.getElementById(id);
+let ctx=null,dec=null,stream=null,proc=null,raf=0,an=null;
+const getT=()=>parseFloat($('T').value);
+function log(text,cls,note){const li=document.createElement('li');if(cls)li.className=cls;
+ li.textContent=text;if(note){const s=document.createElement('small');s.textContent=note;li.appendChild(s)}
+ $('out').prepend(li)}
+async function onMsg(mode,payload){const pw=$('pw').value;
+ if(mode===0)return log(td.decode(payload),'','Texto plano');
+ if(!pw)return log('Mensaje cifrado recibido; falta la clave.','bad');
+ const d=await decrypt(payload,pw);
+ if(d)log(td.decode(d),'ok','Cifrado · autenticado ✓');else log('Mensaje cifrado recibido; la clave no coincide.','bad')}
+function ac(){if(!ctx)ctx=new (window.AudioContext||window.webkitAudioContext)();if(ctx.state==='suspended')ctx.resume();return ctx}
+
+async function build(){const pw=$('pw').value,raw=te.encode($('msg').value);
+ const pay=pw?await encrypt(raw,pw):raw;
+ if(pay.length>255){$('info').textContent='Mensaje demasiado largo (máx. 255 bytes).';return null}
+ return {sym:frame([...pay],pw?1:0),n:pay.length,pw:!!pw}}
+function gauss(){return Math.sqrt(-2*Math.log(1-Math.random()))*Math.cos(2*Math.PI*Math.random())}
+
+$('send').onclick=async()=>{const f=await build();if(!f)return;const c=ac(),T=getT();
+ const x=synth(f.sym,T,c.sampleRate),pad=Math.round(.3*c.sampleRate),y=new Float32Array(x.length+2*pad);y.set(x,pad);
+ const b=c.createBuffer(1,y.length,c.sampleRate);b.copyToChannel(y,0);
+ const s=c.createBufferSource();s.buffer=b;s.connect(c.destination);s.start();
+ $('info').textContent=`Emitiendo ${f.n} bytes${f.pw?' (cifrados)':''} · ${(f.sym.length*T).toFixed(1)} s. Sube el volumen y acerca el receptor.`};
+
+$('loop').onclick=async()=>{const f=await build();if(!f)return;const T=getT(),fs=48000;
+ const x=synth(f.sym,T,fs),lead=Math.floor(Math.random()*20000),y=new Float32Array(lead+x.length+fs/2);y.set(x,lead);
+ const nz=$('noise').value;if(nz!==''){const sg=Math.sqrt(.125/Math.pow(10,parseFloat(nz)/10));for(let i=0;i<y.length;i++)y[i]+=sg*gauss()}
+ const d=new Decoder(fs,T,onMsg);$('info').textContent='Bucle: decodificando la señal sintetizada…';
+ for(let i=0;i<y.length;i+=4096)d.feed(y.subarray(i,i+4096));
+ $('info').textContent='Bucle completado.'};
+
+$('T').onchange=()=>{if(dec)dec=new Decoder(ctx.sampleRate,getT(),onMsg)};
+
+async function stopListen(){cancelAnimationFrame(raf);if(proc){proc.disconnect();proc.onaudioprocess=null;proc=null}
+ if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}dec=null;$('listen').textContent='Escuchar con el micrófono'}
+$('listen').onclick=async()=>{
+ if(stream){return stopListen()}
+ $('err').textContent='';
+ try{const c=ac();
+  stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+  const src=c.createMediaStreamSource(stream);an=c.createAnalyser();an.fftSize=4096;src.connect(an);
+  dec=new Decoder(c.sampleRate,getT(),onMsg);
+  proc=c.createScriptProcessor(4096,1,1);const mute=c.createGain();mute.gain.value=0;
+  proc.onaudioprocess=e=>{if(dec)dec.feed(new Float32Array(e.inputBuffer.getChannelData(0)))};
+  src.connect(proc);proc.connect(mute);mute.connect(c.destination);
+  $('listen').textContent='Detener escucha';draw()}
+ catch(e){stream=null;$('err').textContent='No se pudo abrir el micrófono ('+e.name+'). Necesita HTTPS y permiso; si esta vista lo bloquea, descarga el archivo y ábrelo en tu navegador.'}};
+
+function draw(){const cv=$('cv'),g=cv.getContext('2d'),w=cv.width,h=cv.height,st=getComputedStyle(document.documentElement);
+ const f=new Float32Array(an.frequencyBinCount);an.getFloatFrequencyData(f);
+ g.clearRect(0,0,w,h);const hz=ctx.sampleRate/an.fftSize,lo=1300,hi=4700,n=Math.floor((hi-lo)/hz);
+ g.fillStyle=st.getPropertyValue('--ac');
+ for(let i=0;i<n;i++){const v=Math.max(0,Math.min(1,(f[Math.round(lo/hz)+i]+110)/80));g.fillRect(i*w/n,h-v*h,Math.max(1,w/n),v*h)}
+ g.strokeStyle=st.getPropertyValue('--bd');for(let t=0;t<M;t++){const x=((F0+DF*t-lo)/(hi-lo))*w;g.beginPath();g.moveTo(x,0);g.lineTo(x,6);g.stroke()}
+ raf=requestAnimationFrame(draw)}
+</script></body></html>
